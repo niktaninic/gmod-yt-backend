@@ -1,0 +1,55 @@
+#!/bin/bash
+# Test double for yt-dlp. Lets you exercise the whole Go pipeline (cache,
+# de-duplication, limits, streaming, playlists, prefetch) without YouTube,
+# which blocks datacenter IPs. Needs ffmpeg in PATH.
+#
+#   YTDLP_PATH=$PWD/testdata/fake-ytdlp YTDLP_JS_RUNTIME=none go run ./cmd/server
+#
+# Behaviour depends on the 11-char video id:
+#   LONG*  -> 4000 s (rejected by duration limits, exit 101)
+#   LIVE*  -> live stream (exit 101)
+#   FAIL*  -> yt-dlp error (exit 1)
+#   other  -> 5 s sine wave mp3, takes ~1 s
+# Search (ytsearchN:) returns 3 results of 30 s / 200 s / 3600 s.
+# Any playlist URL returns 5 entries incl. a deleted and a too-long one.
+# Every call is appended to fake-ytdlp-calls.log next to this script.
+
+args=("$@"); out=""; filter=""; url="${args[-1]}"; download=1
+for ((i = 0; i < ${#args[@]}; i++)); do
+  case "${args[$i]}" in
+    --version) echo "fake-1.0"; exit 0 ;;
+    --list-impersonate-targets) exit 0 ;;
+    -o) out="${args[$((i + 1))]}" ;;
+    --break-match-filters) filter="${args[$((i + 1))]}" ;;
+    --skip-download | --flat-playlist) download=0 ;;
+  esac
+done
+echo "$(date +%s) $url" >> "$(dirname "$0")/fake-ytdlp-calls.log"
+
+if [[ "$url" == ytsearch* ]]; then
+  printf 'AAAAAAAAAA1\t30\tFalse\tShort edit\nBBBBBBBBBB2\t200\tFalse\tRight length\nCCCCCCCCCC3\t3600\tFalse\t1h loop\n'
+  exit 0
+fi
+if [[ "$url" == *playlist* ]]; then
+  printf 'plitem00001\t100\tFalse\tFirst\n'
+  printf 'plitem00002\tNA\tFalse\t[Deleted video]\n'
+  printf 'plitem00003\t4000\tFalse\tToo long\n'
+  printf 'plitem00004\t120\tFalse\tFourth\n'
+  printf 'plitem00005\t130\tFalse\tFifth\n'
+  exit 0
+fi
+
+id="${url##*v=}"; dur=5; live=False
+case "$id" in
+  LONG*) dur=4000 ;;
+  LIVE*) live=True; dur=NA ;;
+  FAIL*) echo "ERROR: [youtube] $id: simulated failure" >&2; exit 1 ;;
+esac
+printf '%s\t%s\t%s\t%s\n' "$id" "$dur" "$live" "Title of $id"
+[[ $download == 0 ]] && exit 0
+[[ $live == True ]] && exit 101
+max=$(echo "$filter" | sed -n 's/.*duration <= \([0-9]*\).*/\1/p')
+[[ -n "$max" && $dur -gt $max ]] && exit 101
+
+sleep 1
+ffmpeg -loglevel error -f lavfi -i "sine=frequency=440:duration=$dur" -q:a 5 "${out/\%(ext)s/mp3}" || exit 1
